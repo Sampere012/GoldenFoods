@@ -59,4 +59,5 @@ test/GoldenFoods.code-workspace
 /android/app/src/main/res/drawable*/splash.png
 /android/app/src/main/res/drawable*/ic_launcher_foreground.png
 /android/app/src/main/res/mipmap*/ic_launcher.png
+/web/splash/
 /images/icono/logo-original.png

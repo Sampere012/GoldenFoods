@@ -2,6 +2,8 @@ name: Build & Release (Android)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -112,4 +114,4 @@ jobs:
 
             Verifica las descargas con `SHA256SUMS.txt`.
 
-            **Cambios:** https://github.com/${{ github.repository }}/commits/${{ github.ref_name }}
+            **Cambios:** https://github.com/${{ github.repository }}/commits/${{ inputs.tag || github.ref_name }}

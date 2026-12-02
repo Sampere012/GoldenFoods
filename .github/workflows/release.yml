@@ -97,7 +97,19 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: Golden Foods ${{ steps.assets.outputs.version }}
           files: dist/*
-          generate_release_notes: true
           fail_on_unmatched_files: true
           draft: false
           prerelease: false
+          body: |
+            ## APKs por arquitectura
+
+            | Arquitectura | Archivo | Uso |
+            |---|---|---|
+            | `arm64-v8a` | `GoldenFoods-${{ steps.assets.outputs.version }}-arm64-v8a.apk` | Móviles y tablets modernos (recomendado) |
+            | `armeabi-v7a` | `GoldenFoods-${{ steps.assets.outputs.version }}-armeabi-v7a.apk` | Móviles antiguos de 32 bits |
+            | `x86_64` | `GoldenFoods-${{ steps.assets.outputs.version }}-x86_64.apk` | Emuladores y Chromebooks |
+            | Universal | `GoldenFoods-${{ steps.assets.outputs.version }}-universal.apk` | Cualquier arquitectura (archivo más pesado) |
+
+            Verifica las descargas con `SHA256SUMS.txt`.
+
+            **Cambios:** https://github.com/${{ github.repository }}/commits/${{ github.ref_name }}

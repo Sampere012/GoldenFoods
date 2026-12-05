@@ -257,7 +257,9 @@ class VShopApiService {
     final config = await loadConfig();
     if (config == null || productId == null) return;
     final uri = Uri.parse('${config.baseUrl}/api/products/$productId');
-    final multipart = http.MultipartRequest('PUT', uri)
+    // POST + _method=PUT: PHP sólo parsea multipart en POST (en PHP < 8.4 un
+    // PUT multipart llega sin archivo). Laravel enruta igual al verbo PUT.
+    final multipart = http.MultipartRequest('POST', uri)
       ..headers['Accept'] = 'application/json'
       ..headers['X-API-Token'] = config.token
       ..headers.addAll(
@@ -265,6 +267,7 @@ class VShopApiService {
             ? const <String, String>{}
             : {'X-Store-Slug': config.storeSlug!},
       )
+      ..fields['_method'] = 'PUT'
       ..files.add(
         http.MultipartFile.fromBytes('image', bytes, filename: filename),
       );

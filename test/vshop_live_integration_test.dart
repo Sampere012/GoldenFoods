@@ -23,6 +23,7 @@ void main() {
   final live = Platform.environment['VSHOP_LIVE'] == '1';
   final baseUrl =
       Platform.environment['VSHOP_BASE_URL'] ?? 'http://127.0.0.1:8000';
+  final storeSlug = Platform.environment['VSHOP_STORE_SLUG']?.trim();
   final token = Platform.environment['VSHOP_TOKEN'] ?? '|vshop-demo-token';
   final skipLive = live
       ? null
@@ -57,7 +58,13 @@ void main() {
     repo = BusinessRepository(db);
     await repo.openCash(amount: 1000, actor: 'live-test');
     await repo.setSetting('vshop_enabled', 'true', actor: 'live-test');
-    await repo.setSetting('vshop_base_url', baseUrl, actor: 'live-test');
+    await repo.setSetting(
+      'vshop_base_url',
+      storeSlug == null || storeSlug.isEmpty
+          ? baseUrl
+          : '$baseUrl/b/$storeSlug',
+      actor: 'live-test',
+    );
     await repo.setSetting('vshop_currency', 'MXN', actor: 'live-test');
     await repo.setSetting('vshop_currency_symbol', '\$', actor: 'live-test');
     await repo.setSetting('vshop_connected', 'true', actor: 'live-test');
@@ -77,6 +84,7 @@ void main() {
     final headers = <String, String>{
       'Accept': 'application/json',
       'X-API-Token': ?authToken,
+      if (storeSlug != null && storeSlug.isNotEmpty) 'X-Store-Slug': storeSlug,
       if (body != null) 'Content-Type': 'application/json',
     };
     final encoded = body == null ? null : jsonEncode(body);
@@ -144,7 +152,6 @@ void main() {
       await check('POST', '/api/orders/place', body: const {}, expected: 422);
       await check('GET', '/api/categories', expected: 200);
       await check('GET', '/api/products', expected: 200);
-      await check('GET', '/api/products/agua-mineral-1l', expected: 200);
 
       // Endpoints protegidos: con token válido y sin él.
       for (final path in <String>[
@@ -161,6 +168,46 @@ void main() {
         '/api/orders',
         authToken: '|token-invalido',
         expected: 401,
+      );
+
+      // Pedido propio para probar listado y cambios de estado sin depender de
+      // datos demo en la base de datos.
+      final statusProductResponse = await check(
+        'POST',
+        '/api/products',
+        body: {
+          'name': 'GF Live Status Product $stamp',
+          'price': 3.5,
+          'quantity': 20,
+          'unit': 'unidad',
+        },
+        authToken: token,
+        expected: 201,
+      );
+      final statusProduct =
+          jsonMap(statusProductResponse)['product']! as Map<String, Object?>;
+      final statusProductId = statusProduct['id'];
+      addTearDown(() async {
+        try {
+          await send(
+            'DELETE',
+            '/api/products/$statusProductId',
+            authToken: token,
+          );
+        } catch (_) {}
+      });
+      await check(
+        'POST',
+        '/api/orders/place',
+        body: {
+          'customer_name': 'GF Live Status',
+          'customer_phone': '5550001',
+          'delivery_address': 'Calle Estado 1',
+          'items': [
+            {'product_id': statusProductId, 'quantity': 1},
+          ],
+        },
+        expected: 201,
       );
 
       final ordersResponse = await check(
@@ -234,6 +281,7 @@ void main() {
         'POST',
         '/api/auth/token',
         body: {'name': tempTokenName, 'expires_days': 1},
+        authToken: token,
         expected: 201,
       );
       final tempToken = '${jsonMap(createdToken)['token']}';
@@ -332,7 +380,6 @@ void main() {
           'price': 11.5,
           'quantity': 5,
           'unit': 'unidad',
-          'category_id': 1,
         },
         authToken: token,
         expected: 201,
@@ -408,14 +455,51 @@ void main() {
   test(
     'app y web sincronizan catálogo, pedidos, estados, caja e IPB sin duplicar',
     () async {
+      // Pedido web real para probar la importación sin depender de datos demo.
+      final orderStamp = DateTime.now().microsecondsSinceEpoch;
+      final orderProductResponse = await check(
+        'POST',
+        '/api/products',
+        body: {
+          'name': 'GF Live Order Product $orderStamp',
+          'price': 7.5,
+          'quantity': 50,
+          'unit': 'unidad',
+        },
+        authToken: token,
+        expected: 201,
+      );
+      final orderProduct =
+          jsonMap(orderProductResponse)['product']! as Map<String, Object?>;
+      final orderProductId = orderProduct['id'];
+      addTearDown(() async {
+        try {
+          await send(
+            'DELETE',
+            '/api/products/$orderProductId',
+            authToken: token,
+          );
+        } catch (_) {}
+      });
+      final placedOrderResponse = await check(
+        'POST',
+        '/api/orders/place',
+        body: {
+          'customer_name': 'GF Live Sync',
+          'customer_phone': '5550100',
+          'delivery_address': 'Calle Sync 1',
+          'items': [
+            {'product_id': orderProductId, 'quantity': 2},
+          ],
+        },
+        expected: 201,
+      );
+      final remoteOrderId =
+          (jsonMap(placedOrderResponse)['order']! as Map<String, Object?>)['id'];
       final remoteOrders = await api.getOrders(perPage: 100);
       final remoteOrder = remoteOrders.firstWhere(
-        (order) =>
-            order['status'] == 'pending' &&
-            order['items'] is List &&
-            (order['items'] as List).isNotEmpty,
+        (order) => '${order['id']}' == '$remoteOrderId',
       );
-      final remoteOrderId = remoteOrder['id'];
       final remoteStatus = '${remoteOrder['status']}';
       addTearDown(() async {
         try {
@@ -449,6 +533,14 @@ void main() {
 
       final uniqueName =
           'GF Live Sync ${DateTime.now().microsecondsSinceEpoch}';
+      final syncCategory = await api.createCategory(
+        'GF Live Sync Cat $orderStamp',
+      );
+      addTearDown(() async {
+        try {
+          await api.request('DELETE', '/api/categories/${syncCategory.id}');
+        } catch (_) {}
+      });
       final uniqueProduct = await repo.createRecord('finished_products', {
         'name': uniqueName,
         'unit': 'unidad',
@@ -465,7 +557,7 @@ void main() {
       await repo.saveVShopProductMap({
         'localName': uniqueName,
         'isActive': true,
-        'vshopCategoryId': 4,
+        'vshopCategoryId': syncCategory.id,
       });
 
       // El kardex se abre con las existencias que ya existen; si se activara
@@ -492,7 +584,7 @@ void main() {
       publishedId = published.single['id'];
       expect(number(published.single['price']), 25.5);
       expect(number(published.single['quantity']), 12);
-      expect(published.single['category_id'], 4);
+      expect(published.single['category_id'], syncCategory.id);
 
       // Multipart: la foto se sube una vez y VShop la sirve por /storage.
       const png =

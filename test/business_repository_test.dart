@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:golden_foods_control/core/data/app_database.dart';
 import 'package:golden_foods_control/core/data/business_repository.dart';
@@ -441,6 +443,44 @@ void main() {
         expect(await repo.lowStockCount(), 0);
       },
     );
+
+    test('producción usa la foto de la receta y refleja sus cambios', () async {
+      await prepareBread();
+      final product = await repo.findByTitle('products', 'Pan');
+      final firstImage = base64Encode(const [1, 2, 3]);
+      final secondImage = base64Encode(const [4, 5, 6]);
+
+      await repo.updateRecord(product!['id']! as String, 'products', {
+        ...product,
+        'imageData': firstImage,
+      }, actor: 'test');
+
+      await repo.createProduction({
+        'productName': 'Pan',
+        'quantity': 10,
+        'defective': 0,
+        'lost': 0,
+        'date': '2024-01-10',
+      }, actor: 'test');
+
+      final production = (await repo.list('production')).single;
+      final finished = (await repo.list('finished_products')).single;
+      expect(production['imageData'], firstImage);
+      expect(finished['imageData'], firstImage);
+
+      // Al cambiar la foto de la receta, producción y VShop deben ver la
+      // nueva imagen sin volver a producir.
+      await repo.updateRecord(product['id']! as String, 'products', {
+        ...product,
+        'imageData': secondImage,
+      }, actor: 'test');
+
+      expect((await repo.list('production')).single['imageData'], secondImage);
+      expect(
+        (await repo.list('finished_products')).single['imageData'],
+        secondImage,
+      );
+    });
   });
 
   group('BusinessRepository – corte automático de dividendos', () {
@@ -549,6 +589,84 @@ void main() {
       expect(cut['triggerReason'], 'monto');
       expect(cut['allocations'], hasLength(2));
       expect((await repo.list('profit_distributions')), hasLength(1));
+    });
+
+    test('aplica un umbral de producción pendiente aunque el cierre no sume ganancia nueva', () async {
+      await repo.createRecord('inventory', {
+        'name': 'Harina',
+        'unit': 'kg',
+        'quantity': 20,
+        'unitCost': 10.0,
+        'minimum': 0,
+      }, actor: 'test');
+      await repo.createRecord('products', {
+        'name': 'Dulce',
+        'yieldCount': 1,
+        'sellingPrice': 20.0,
+        'recipe': '[{"name":"Harina","quantity":1}]',
+      }, actor: 'test');
+      await createDistribution(
+        byProfit: true,
+        profitThreshold: 1000,
+        byProduction: false,
+        productionThreshold: 0,
+      );
+      final today = BusinessRepository.dateKey();
+
+      // Se produce de más antes de activar el umbral de producción, y el
+      // cierre deja ganancia acumulada sin llegar al umbral de dinero.
+      await repo.createProduction({
+        'productName': 'Dulce',
+        'quantity': 10,
+        'defective': 0,
+        'lost': 0,
+        'date': today,
+      }, actor: 'test');
+      await repo.openCash(amount: 0, actor: 'test');
+      await repo.createRecord('cash', {
+        'name': 'Venta',
+        'type': 'Ingreso',
+        'category': 'Venta',
+        'amount': 300.0,
+        'date': today,
+      }, actor: 'test');
+      final firstClose = await repo.closeCash(
+        countedAmount: 300,
+        actor: 'test',
+      );
+      expect(firstClose['profitDistribution'], isNull);
+
+      var config = (await repo.list('dividends')).single;
+      expect(config['accumulatedProfitCents'], 20000);
+      expect(config['accumulatedProductionUnits'], 10);
+
+      // Ahora sí se activa el umbral de producción. El siguiente cierre no
+      // aporta ganancia nueva, pero debe disparar el corte con la ganancia
+      // que quedó acumulada del cierre anterior.
+      await repo.updateRecord(config['id']! as String, 'dividends', {
+        ...config,
+        'autoCutByProduction': true,
+        'autoCutProductionThreshold': 8.0,
+      }, actor: 'test');
+
+      await repo.openCash(
+        amount: 0,
+        actor: 'test',
+        at: DateTime.now().add(const Duration(days: 1)),
+      );
+      final secondClose = await repo.closeCash(
+        countedAmount: 0,
+        actor: 'test',
+        at: DateTime.now().add(const Duration(days: 1)),
+      );
+      final cut = secondClose['profitDistribution']! as Map<String, Object?>;
+
+      expect(cut['automatic'], isTrue);
+      expect(cut['triggerReason'], 'producción');
+      expect(cut['netCents'], 20000);
+      config = (await repo.list('dividends')).single;
+      expect(config['accumulatedProfitCents'], 0);
+      expect(config['accumulatedProductionUnits'], 0);
     });
   });
 

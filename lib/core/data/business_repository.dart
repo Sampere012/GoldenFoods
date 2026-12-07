@@ -126,7 +126,55 @@ class BusinessRepository {
       whereArgs: [module],
       orderBy: 'created_at DESC',
     );
-    return rows.map(_decodeRecord).toList(growable: false);
+    final records = rows.map(_decodeRecord).toList(growable: false);
+    if (module == 'production') {
+      return _attachProductImages(records);
+    }
+    return records;
+  }
+
+  /// Producción usa la foto vigente de «Productos, recetas y costos». No se
+  /// duplica la imagen en cada registro de producción: se resuelve al leer,
+  /// así un cambio de foto se refleja también en el historial y no engorda
+  /// la base con varias copias del mismo base64.
+  Future<List<Map<String, Object?>>> _attachProductImages(
+    List<Map<String, Object?>> records,
+  ) async {
+    if (records.isEmpty) return records;
+    final imagesByName = <String, String>{};
+    for (final module in ['products', 'finished_products']) {
+      final rows = await _db.query(
+        'records',
+        where: 'module = ?',
+        whereArgs: [module],
+      );
+      for (final row in rows) {
+        final item = _decodeRecord(row);
+        final name = (item['name'] as String? ?? '').trim().toLowerCase();
+        final image = _imageValue(item['imageData']);
+        if (name.isEmpty || image == null || imagesByName.containsKey(name)) {
+          continue;
+        }
+        imagesByName[name] = image;
+      }
+    }
+    for (final record in records) {
+      final name = (record['productName'] as String? ?? '')
+          .trim()
+          .toLowerCase();
+      if (name.isEmpty) continue;
+      // Las variantes se llaman «Receta · Variante»: si la foto sólo está en la
+      // receta base, se usa esa misma imagen.
+      final baseName = name.split(' · ').first;
+      final image = imagesByName[name] ?? imagesByName[baseName];
+      if (image != null) record['imageData'] = image;
+    }
+    return records;
+  }
+
+  static String? _imageValue(Object? value) {
+    if (value is String && value.trim().isNotEmpty) return value;
+    return null;
   }
 
   Future<List<Map<String, Object?>>> ingredientUsageHistory({
@@ -505,6 +553,19 @@ class BusinessRepository {
             createIfMissing: newOutstanding > 0,
             phone: values['phone'] as String?,
             address: values['address'] as String?,
+          );
+        }
+      }
+      if (module == 'products') {
+        final previousImage = _imageValue(previous['imageData']);
+        final currentImage = _imageValue(values['imageData']);
+        if (previousImage != currentImage && currentImage != null) {
+          await _syncRecipeImageToFinishedStock(
+            txn,
+            (values['name'] as String? ?? previous['name'] as String? ?? '')
+                .trim(),
+            currentImage,
+            now,
           );
         }
       }
@@ -1260,7 +1321,7 @@ class BusinessRepository {
           'unitCost': unitCost ?? 0,
           'sellingPrice': recipeProduct?['sellingPrice'] ?? 0,
           'minimum': minimum ?? _number(recipeProduct?['minimum']),
-          'imageData': recipeProduct?['imageData'],
+          'imageData': ?_imageValue(recipeProduct?['imageData']),
           'sku': recipeProduct?['sku'] ?? '',
           'productType': recipeProduct?['productType'] ?? 'elaborado',
           'variants': recipeProduct?['variants'] ?? '',
@@ -1298,9 +1359,12 @@ class BusinessRepository {
       updated['sellingPrice'] = _number(recipeProduct['sellingPrice']);
       updated['priceBreakdown'] = recipeProduct['priceBreakdown'] ?? '';
     }
-    if ((item['imageData'] == null || item['imageData'] == '') &&
-        recipeProduct?['imageData'] != null) {
-      updated['imageData'] = recipeProduct!['imageData'];
+    // La foto de «Productos, recetas y costos» es la fuente de verdad: si la
+    // receta tiene imagen, se copia al producto terminado aunque antes tuviera
+    // una foto antigua. VShop y Producción muestran siempre la misma foto.
+    final recipeImage = _imageValue(recipeProduct?['imageData']);
+    if (recipeImage != null) {
+      updated['imageData'] = recipeImage;
     }
     await _updateRecord(
       txn,
@@ -1321,6 +1385,34 @@ class BusinessRepository {
       refId: movementRefId,
       reason: movementReason,
     );
+  }
+
+  /// Copia la foto de la receta a sus productos terminados (incluidas las
+  /// variantes) para que la tienda conserve una única imagen visible.
+  Future<void> _syncRecipeImageToFinishedStock(
+    DatabaseExecutor txn,
+    String productName,
+    String imageData,
+    String now,
+  ) async {
+    final normalized = productName.trim().toLowerCase();
+    if (normalized.isEmpty) return;
+    final variantPrefix = '$normalized · ';
+    final rows = await txn.query(
+      'records',
+      where: 'module = ?',
+      whereArgs: ['finished_products'],
+    );
+    for (final row in rows) {
+      final item = _decodeRecord(row);
+      final title = (item['name'] as String? ?? '').trim().toLowerCase();
+      if (title != normalized && !title.startsWith(variantPrefix)) continue;
+      if (_imageValue(item['imageData']) == imageData) continue;
+      await _updateRecord(txn, row['id']! as String, 'finished_products', {
+        ...item,
+        'imageData': imageData,
+      }, now);
+    }
   }
 
   Future<void> _recordFinishedMovement(
@@ -2135,60 +2227,63 @@ class BusinessRepository {
         DateTime.now().toUtc().toIso8601String(),
       );
     });
-    if (addedProfitCents > 0) {
-      try {
-        final configurations = await list('dividends');
-        if (configurations.isNotEmpty) {
-          final config = configurations.first;
-          final automatic =
-              (config['autoCutByProfit'] == true &&
-                  _number(config['autoCutProfitThreshold']) > 0) ||
-              (config['autoCutByProduction'] == true &&
-                  _number(config['autoCutProductionThreshold']) > 0);
-          if (automatic) {
-            final cut = await _db.transaction(
-              (txn) => _accrueAutomaticDividendCut(
-                txn,
-                periodId: sessionDate,
-                addedProfitCents: addedProfitCents,
-                addedProductionUnits: 0,
-                actor: actor,
-                now: DateTime.now().toUtc().toIso8601String(),
-              ),
-            );
-            if (cut == null) {
-              updated['profitDistributionMessage'] =
-                  'Ganancia acumulada para el próximo corte automático.';
-            } else {
-              updated['profitDistribution'] = await _notifyAutomaticDividendCut(
-                cut,
-              );
-            }
-          } else {
-            final distribution = await createProfitDistribution(
-              configId: config['id']! as String,
+    var profitHandled = false;
+    try {
+      final configurations = await list('dividends');
+      if (configurations.isNotEmpty) {
+        final config = configurations.first;
+        final automatic =
+            (config['autoCutByProfit'] == true &&
+                _number(config['autoCutProfitThreshold']) > 0) ||
+            (config['autoCutByProduction'] == true &&
+                _number(config['autoCutProductionThreshold']) > 0);
+        if (automatic) {
+          profitHandled = true;
+          // Se evalúa en cada cierre, incluso si el día no aportó ganancia
+          // nueva: así un umbral de producción ya alcanzado se aplica en
+          // cuanto exista ganancia acumulada de cierres anteriores.
+          final outcome = await _db.transaction(
+            (txn) => _accrueAutomaticDividendCut(
+              txn,
               periodId: sessionDate,
-              netCents: addedProfitCents,
+              addedProfitCents: addedProfitCents,
+              addedProductionUnits: 0,
               actor: actor,
-              metadata: {
-                if (session['reopenedAt'] != null) 'reopenedSession': true,
-              },
-            );
-            updated['profitDistribution'] = distribution;
-          }
-        } else {
-          updated['profitDistributionError'] =
-              'No hay una distribución de participantes configurada.';
-          updated['profitProcessedNetCents'] = previouslyProcessedProfitCents;
-          await updateRecord(
-            session['id']! as String,
-            cashSessionsModule,
-            updated,
-            actor: actor,
+              now: DateTime.now().toUtc().toIso8601String(),
+            ),
           );
+          final cut = outcome?.distribution;
+          final pendingReason = outcome?.pendingReason;
+          if (cut != null) {
+            updated['profitDistribution'] = await _notifyAutomaticDividendCut(
+              cut,
+            );
+          } else if (pendingReason != null) {
+            updated['profitDistributionMessage'] = pendingReason;
+          } else if (addedProfitCents > 0) {
+            updated['profitDistributionMessage'] =
+                'Ganancia acumulada para el próximo corte automático.';
+          } else {
+            updated['profitDistributionMessage'] =
+                'No hubo ganancia neta positiva que distribuir en este cierre.';
+          }
+        } else if (addedProfitCents > 0) {
+          profitHandled = true;
+          final distribution = await createProfitDistribution(
+            configId: config['id']! as String,
+            periodId: sessionDate,
+            netCents: addedProfitCents,
+            actor: actor,
+            metadata: {
+              if (session['reopenedAt'] != null) 'reopenedSession': true,
+            },
+          );
+          updated['profitDistribution'] = distribution;
         }
-      } catch (error) {
-        updated['profitDistributionError'] = error.toString();
+      } else if (addedProfitCents > 0) {
+        profitHandled = true;
+        updated['profitDistributionError'] =
+            'No hay una distribución de participantes configurada.';
         updated['profitProcessedNetCents'] = previouslyProcessedProfitCents;
         await updateRecord(
           session['id']! as String,
@@ -2197,11 +2292,21 @@ class BusinessRepository {
           actor: actor,
         );
       }
-    } else if (positiveNetProfitCents == 0) {
-      updated['profitDistributionMessage'] =
-          'No hubo ganancia neta positiva que distribuir en este cierre.';
-    } else {
-      updated['profitDistributionMessage'] = 'La ganancia de este cierre ya fue procesada; no se duplicó el reparto.';
+    } catch (error) {
+      profitHandled = true;
+      updated['profitDistributionError'] = error.toString();
+      updated['profitProcessedNetCents'] = previouslyProcessedProfitCents;
+      await updateRecord(
+        session['id']! as String,
+        cashSessionsModule,
+        updated,
+        actor: actor,
+      );
+    }
+    if (!profitHandled) {
+      updated['profitDistributionMessage'] = positiveNetProfitCents == 0
+          ? 'No hubo ganancia neta positiva que distribuir en este cierre.'
+          : 'La ganancia de este cierre ya fue procesada; no se duplicó el reparto.';
     }
     return updated;
   }
@@ -3688,7 +3793,7 @@ class BusinessRepository {
     final consumption = <Map<String, Object?>>[];
     final bomLines = <Map<String, Object?>>[];
     final ipbRef = _newId();
-    Map<String, Object?>? automaticCut;
+    _AutomaticCutOutcome? cutOutcome;
     await _db.transaction((txn) async {
       for (final entry in recipe) {
         if (entry is! Map<String, dynamic>) {
@@ -3818,7 +3923,7 @@ class BusinessRepository {
         saved['id']! as String,
         {'product': productName, 'quantity': quantity},
       );
-      automaticCut = await _accrueAutomaticDividendCut(
+      cutOutcome = await _accrueAutomaticDividendCut(
         txn,
         periodId: (production['date'] as String? ?? '').trim().isEmpty
             ? dateKey()
@@ -3829,9 +3934,11 @@ class BusinessRepository {
         now: now,
       );
     });
+    final automaticCut = cutOutcome?.distribution;
+    final pendingCutReason = cutOutcome?.pendingReason;
     final notifiedCut = automaticCut == null
         ? null
-        : await _notifyAutomaticDividendCut(automaticCut!);
+        : await _notifyAutomaticDividendCut(automaticCut);
     final declaredCost = _number(values['unitCost']) > 0
         ? _number(values['unitCost'])
         : _number(product['unitCost']);
@@ -3846,6 +3953,7 @@ class BusinessRepository {
         ),
         'goodQuantity': goodQuantity,
         'automaticProfitDistribution': notifiedCut,
+        'automaticProfitDistributionPending': ?pendingCutReason,
       }
       ..remove('yieldCount')
       ..remove('batchCount');
@@ -4027,7 +4135,9 @@ class BusinessRepository {
     return saved;
   }
 
-  Future<Map<String, Object?>?> _accrueAutomaticDividendCut(
+  /// Resultado de evaluar los umbrales automáticos: o se reparte una
+  /// distribución, o el umbral quedó pendiente porque aún no hay ganancia.
+  Future<_AutomaticCutOutcome?> _accrueAutomaticDividendCut(
     DatabaseExecutor txn, {
     required String periodId,
     required int addedProfitCents,
@@ -4065,8 +4175,12 @@ class BusinessRepository {
         byProfit && totalProfit >= (profitThreshold * 100).round();
     final productionReached =
         byProduction && accruedProduction >= productionThreshold;
-    final shouldCut = profitReached || productionReached;
-    final cutNow = shouldCut && totalProfit > 0;
+    final triggerReached = profitReached || productionReached;
+    // Un corte reparte ganancia: si todavía no hay ganancia acumulada (por
+    // ejemplo, se alcanzó el umbral de producción antes de vender), el corte
+    // queda pendiente y se ejecuta en cuanto exista ganancia, conservando lo
+    // producido en `accumulatedProductionUnits`.
+    final cutNow = triggerReached && totalProfit > 0;
     final updatedConfig = Map<String, Object?>.from(config)
       ..['accumulatedProfitCents'] = cutNow ? 0 : totalProfit
       ..['accumulatedProductionUnits'] = cutNow ? 0 : accruedProduction;
@@ -4077,13 +4191,19 @@ class BusinessRepository {
       updatedConfig,
       now,
     );
-    if (!cutNow) return null;
+    if (!cutNow) {
+      if (!triggerReached) return null;
+      return const _AutomaticCutOutcome.pending(
+        'Umbral de producción alcanzado; el corte de dividendos se aplicará '
+        'al cerrar la caja con ganancia.',
+      );
+    }
 
     final reasons = [
       if (profitReached) 'monto',
       if (productionReached) 'producción',
     ];
-    return _createProfitDistributionInTransaction(
+    final distribution = await _createProfitDistributionInTransaction(
       txn,
       configId: configRow['id']! as String,
       periodId: periodId,
@@ -4098,6 +4218,7 @@ class BusinessRepository {
         if (byProduction) 'productionThreshold': productionThreshold,
       },
     );
+    return _AutomaticCutOutcome.distribution(distribution);
   }
 
   Future<Map<String, Object?>> _notifyAutomaticDividendCut(
@@ -5677,4 +5798,18 @@ class BusinessRepository {
       );
     });
   }
+}
+
+/// Resultado de evaluar los umbrales automáticos de dividendos: o se reparte
+/// una distribución, o el umbral quedó pendiente porque aún no hay ganancia.
+class _AutomaticCutOutcome {
+  const _AutomaticCutOutcome.distribution(
+    Map<String, Object?> this.distribution,
+  ) : pendingReason = null;
+
+  const _AutomaticCutOutcome.pending(String this.pendingReason)
+    : distribution = null;
+
+  final Map<String, Object?>? distribution;
+  final String? pendingReason;
 }

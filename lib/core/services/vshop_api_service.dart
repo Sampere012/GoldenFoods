@@ -129,7 +129,8 @@ class VShopApiService {
       if (bIndex != -1 && segments.length > bIndex + 1) {
         storeSlug = segments[bIndex + 1];
         final prefix = segments.take(bIndex).join('/');
-        root = '${uri.scheme}://${uri.authority}'
+        root =
+            '${uri.scheme}://${uri.authority}'
             '${prefix.isEmpty ? '' : '/$prefix'}';
       }
     }
@@ -164,15 +165,19 @@ class VShopApiService {
     if (cleanName.isEmpty) {
       throw ArgumentError('Escribe el nombre de la tienda.');
     }
-    final response = await request('POST', '/api/store/business-info', body: {
-      'store_name': cleanName,
-      'phone': (phone ?? '').trim(),
-      'email': (email ?? '').trim(),
-      'address': (address ?? '').trim(),
-      'city': (city ?? '').trim(),
-      'country': (country ?? '').trim(),
-      'whatsapp_number': (whatsappNumber ?? '').trim(),
-    });
+    final response = await request(
+      'POST',
+      '/api/store/business-info',
+      body: {
+        'store_name': cleanName,
+        'phone': (phone ?? '').trim(),
+        'email': (email ?? '').trim(),
+        'address': (address ?? '').trim(),
+        'city': (city ?? '').trim(),
+        'country': (country ?? '').trim(),
+        'whatsapp_number': (whatsappNumber ?? '').trim(),
+      },
+    );
     final map = _asMap(response['store'] ?? response['data'] ?? response);
     return storeInfoFromMap(map);
   }
@@ -248,14 +253,16 @@ class VShopApiService {
   }
 
   /// VShop recibe la imagen por multipart; se usa solo cuando la foto local
-  /// cambió para no volver a subirla en cada sincronización.
-  Future<void> updateProductImage(
+  /// cambió para no volver a subirla en cada sincronización. Devuelve `false`
+  /// si no hay producto remoto todavía: el llamador no debe marcar la imagen
+  /// como sincronizada en ese caso.
+  Future<bool> updateProductImage(
     Object? productId,
     Uint8List bytes, {
     String filename = 'producto.jpg',
   }) async {
     final config = await loadConfig();
-    if (config == null || productId == null) return;
+    if (config == null || productId == null) return false;
     final uri = Uri.parse('${config.baseUrl}/api/products/$productId');
     // POST + _method=PUT: PHP sólo parsea multipart en POST (en PHP < 8.4 un
     // PUT multipart llega sin archivo). Laravel enruta igual al verbo PUT.
@@ -271,9 +278,10 @@ class VShopApiService {
       ..files.add(
         http.MultipartFile.fromBytes('image', bytes, filename: filename),
       );
-    final streamed = await multipart.send().timeout(_timeout);
+    final streamed = await _client.send(multipart).timeout(_timeout);
     final response = await http.Response.fromStream(streamed);
     _decode(response, fallback: 'No se pudo subir la imagen del producto.');
+    return true;
   }
 
   Future<List<Map<String, Object?>>> getOrders({

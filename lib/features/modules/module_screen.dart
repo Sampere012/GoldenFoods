@@ -609,6 +609,8 @@ class _ModuleScreenState extends State<ModuleScreen> {
       final notificationError = automaticCut is Map
           ? automaticCut['notificationError'] as String?
           : null;
+      final pendingCut =
+          createdRecord?['automaticProfitDistributionPending'] as String?;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -616,6 +618,8 @@ class _ModuleScreenState extends State<ModuleScreen> {
                 ? notificationError == null
                       ? 'Producción guardada y corte automático de dividendos notificado.'
                       : 'Producción y corte guardados; falló la notificación: $notificationError'
+                : pendingCut != null
+                ? 'Producción guardada. $pendingCut'
                 : 'Registro guardado en el dispositivo.',
           ),
         ),
@@ -897,6 +901,11 @@ class _ModuleScreenState extends State<ModuleScreen> {
       return;
     }
     if (!mounted) return;
+    // La lista de producción ya trae la foto vigente de «Productos, recetas y
+    // costos»; el producto terminado queda como respaldo para datos antiguos.
+    final imageBytes = _imageBytes(
+      production['imageData'] ?? finishedProduct?['imageData'],
+    );
 
     final produced = _number(production['quantity']);
     final defective = _number(production['defective']);
@@ -940,6 +949,19 @@ class _ModuleScreenState extends State<ModuleScreen> {
               'Producción del ${production['date'] ?? ''}',
               style: const TextStyle(color: AppColors.muted),
             ),
+            if (imageBytes != null) ...[
+              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Image.memory(
+                  imageBytes,
+                  height: 190,
+                  width: double.infinity,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
             _DetailLine(
               label: 'Cantidad producida',

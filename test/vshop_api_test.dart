@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -190,6 +191,32 @@ void main() {
     final body = jsonDecode(request.body) as Map<String, dynamic>;
     final products = body['products'] as List<dynamic>;
     expect(products.first['name'], 'Pan');
+  });
+
+  test('updateProductImage envía la foto como multipart POST', () async {
+    await configure();
+    final uploaded = await api.updateProductImage(
+      7,
+      Uint8List.fromList(const [1, 2, 3]),
+    );
+
+    expect(uploaded, isTrue);
+    final request = requests.single;
+    expect(request.method, 'POST');
+    expect(request.url.path, '/api/products/7');
+    expect(request.headers['X-API-Token'], 'token-secreto');
+    expect(request.headers['content-type'], contains('multipart/form-data'));
+    expect(request.body, contains('name="_method"'));
+    expect(request.body, contains('name="image"'));
+  });
+
+  test('updateProductImage no marca éxito si falta configuración', () async {
+    final uploaded = await api.updateProductImage(
+      7,
+      Uint8List.fromList(const [1, 2, 3]),
+    );
+    expect(uploaded, isFalse);
+    expect(requests, isEmpty);
   });
 
   test('updateOrderStatus envía PUT con el estado', () async {

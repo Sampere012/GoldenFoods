@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:crypto/crypto.dart';
 
 import '../data/business_repository.dart';
 import 'notification_service.dart';
@@ -200,13 +202,18 @@ class VShopSyncService {
     }
     final stock = await repository.publishedStock();
     final localProducts = await repository.list('finished_products');
+    final recipes = <String, Map<String, Object?>>{};
+    for (final product in await repository.list('products')) {
+      final name = (product['name'] as String? ?? '').trim().toLowerCase();
+      if (name.isNotEmpty) recipes[name] = product;
+    }
     final payloads = <Map<String, Object?>>[];
     for (final item in localProducts) {
       final name = (item['name'] as String? ?? '').trim();
       if (name.isEmpty) continue;
       final map = published[name.toLowerCase()];
       if (map == null) continue;
-      final recipe = await repository.findByTitle('products', name);
+      final recipe = _recipeFor(recipes, name);
       final categoryId = map['vshopCategoryId'];
       final body = <String, Object?>{
         'name': name,
@@ -237,7 +244,7 @@ class VShopSyncService {
       final remote = remoteByName[name];
       if (remote == null) continue;
       final existing = published[name];
-      await repository.saveVShopProductMap({
+      final savedMap = {
         ...?existing,
         'localName': body['name'],
         'vshopProductId': remote['id'],
@@ -245,31 +252,68 @@ class VShopSyncService {
         'categoryId': body['category_id'],
         'lastSyncedAt': DateTime.now().toIso8601String(),
         'imageSynced': existing?['imageSynced'] ?? false,
-      });
+      };
+      await repository.saveVShopProductMap(savedMap);
+      // Se actualiza en memoria para que la subida de imagen de esta misma
+      // sincronización ya tenga el ID remoto de los productos recién creados.
+      published[name] = savedMap;
     }
 
     for (final item in localProducts) {
       final name = (item['name'] as String? ?? '').trim();
       final map = published[name.toLowerCase()];
-      if (map == null || map['imageSynced'] == true) continue;
-      final recipe = await repository.findByTitle('products', name);
-      final imageData = item['imageData'] ?? recipe?['imageData'];
-      if (imageData is! String || imageData.isEmpty) continue;
+      if (map == null) continue;
+      final recipe = _recipeFor(recipes, name);
+      // Misma foto que «Productos, recetas y costos»: producción y VShop
+      // comparten la imagen. La receta manda sobre una foto antigua del
+      // producto terminado; en variantes se busca también la receta base.
+      final imageData =
+          _nonEmptyImage(recipe?['imageData']) ??
+          _nonEmptyImage(item['imageData']);
+      if (imageData == null) continue;
+      late final List<int> bytes;
       try {
-        await api.updateProductImage(
+        bytes = base64Decode(imageData);
+      } on FormatException {
+        continue;
+      }
+      final hash = sha256.convert(bytes).toString();
+      if (map['imageSynced'] == true && map['imageHash'] == hash) continue;
+      try {
+        final uploadedOk = await api.updateProductImage(
           map['vshopProductId'],
-          base64Decode(imageData),
+          Uint8List.fromList(bytes),
         );
-        await repository.saveVShopProductMap({
+        if (!uploadedOk) continue;
+        final savedMap = {
           ...map,
           'localName': name,
           'imageSynced': true,
-        });
+          'imageHash': hash,
+        };
+        await repository.saveVShopProductMap(savedMap);
+        published[name.toLowerCase()] = savedMap;
       } catch (_) {
         // La foto es opcional: se reintenta en la siguiente sincronización.
       }
     }
     return payloads.length;
+  }
+
+  /// Las variantes terminadas se llaman «Receta · Variante»; su ficha base
+  /// conserva la descripción y la foto de la receta original.
+  static Map<String, Object?>? _recipeFor(
+    Map<String, Map<String, Object?>> recipes,
+    String name,
+  ) {
+    final normalized = name.trim().toLowerCase();
+    if (normalized.isEmpty) return null;
+    return recipes[normalized] ?? recipes[normalized.split(' · ').first];
+  }
+
+  static String? _nonEmptyImage(Object? value) {
+    if (value is String && value.trim().isNotEmpty) return value;
+    return null;
   }
 
   /// Importa pedidos de VShop `(cantidad importada, pedidos nuevos)`.

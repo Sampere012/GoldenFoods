@@ -133,5 +133,14 @@ Este archivo documenta las decisiones y cambios funcionales realizados para cont
 - **VShop, respaldo sin GD**: `store()` valida la imagen y, si GD/WebP no está disponible o el intento de optimización falla, guarda el original JPG/PNG/WebP en el disco público y deja `thumbnail` en `null` (la URL de miniatura cae a la imagen). También se omite la optimización cuando la estimación de memoria supera el `memory_limit`. Un fallo de Cloudinary con disco público local cae al disco local en vez de devolver 500.
 - **VShop, S3 seguro**: `config/filesystems.php` solo usa el disco `s3` cuando hay bucket y credenciales; un `.env` incompleto vuelve a `local` en vez de romper todas las subidas.
 - **GoldenFoods**: el botón «Publicar» ahora informa si el catálogo subió pero alguna foto falló (`pushCatalog(imageErrors:)`), en lugar de ocultar el error de imagen.
-- **Paquete GoogieHost**: se actualizó `GoogieHost-VShop.zip` con el soporte de respaldo y la nota de solución de problemas; SHA-256 `6df5522306f970105e75ec5dbffc97ced95d835c4a3de9dd792d6832341b6446`.
-- Validación: VShop `php artisan test` con **51 pruebas** en verde y caso nuevo de respaldo sin optimización; GoldenFoods `flutter analyze` sin problemas y `flutter test` con **147 pruebas en verde** (+2 omitidas sin `VSHOP_LIVE`).
+- **Paquete GoogieHost**: se actualizó `GoogieHost-VShop.zip` con el soporte de respaldo, el visor de registros y la nota de solución de problemas; SHA-256 `e52c6556c09537f66dd9ad1c80fd279096ba8e909133848f82ad7e524764e8f9`.
+- Validación: VShop `php artisan test` con **56 pruebas** en verde y casos nuevos de respaldo sin optimización y visor de registros; GoldenFoods `flutter analyze` sin problemas y `flutter test` con **147 pruebas en verde** (+2 omitidas sin `VSHOP_LIVE`).
+
+## Cambio 2026-12-07: visor de registros en el panel de VShop
+
+- **Peticiones API**: nuevo middleware `LogApiResponse` que escribe en `storage/logs/api-<fecha>.log` una entrada por llamada con método, ruta, estado HTTP, duración, tienda, ID de token, IP, archivos recibidos (nombre, tamaño, MIME) y el mensaje de error devuelto. Los 5xx se registran como `ERROR` y los 4xx como `WARNING`.
+- **Datos sensibles**: no se guarda el token, la contraseña ni el contenido de las imágenes; los textos largos se resumen por tamaño y los campos sensibles se ocultan.
+- **Errores de Laravel**: el visor también lee `laravel.log` y agrupa las trazas de una excepción en una sola entrada.
+- **Panel**: botón **Registros** (`/admin/logs`) con pestañas de peticiones/errores, búsqueda, filtro por nivel, paginación, descarga, vaciado y auto-refresco cada 5 s.
+- **Paquete GoogieHost**: el ZIP incluye los archivos nuevos y el `LEEME` explica cómo entrar a **Registros** y limpiar cachés para activar el canal de log.
+- Validación: VShop `php artisan test` con **56 pruebas** en verde (`AdminLogViewerTest` cubre acceso, filtros, descarga, vaciado y escritura del log de API).

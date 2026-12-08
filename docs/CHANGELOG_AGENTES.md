@@ -144,3 +144,12 @@ Este archivo documenta las decisiones y cambios funcionales realizados para cont
 - **Panel**: botón **Registros** (`/admin/logs`) con pestañas de peticiones/errores, búsqueda, filtro por nivel, paginación, descarga, vaciado y auto-refresco cada 5 s.
 - **Paquete GoogieHost**: el ZIP incluye los archivos nuevos y el `LEEME` explica cómo entrar a **Registros** y limpiar cachés para activar el canal de log.
 - Validación: VShop `php artisan test` con **56 pruebas** en verde (`AdminLogViewerTest` cubre acceso, filtros, descarga, vaciado y escritura del log de API).
+
+## Cambio 2026-12-08: 500 al publicar catálogo y excepción real en el visor
+
+- **Causa probable**: `POST /api/products/bulk` creaba cada producto nuevo con `Str::slug(name)` y `products` tiene índice único `(store_id, slug)`. Al republicar un catálogo cuyo nombre ya existía en el servidor (por ejemplo, tras restaurar una copia y perder los IDs remotos), la inserción rompía con una violación de clave duplicada y VShop respondía 500.
+- **VShop, slugs**: el slug se calcula ahora en el evento `saving` con `Product::uniqueSlug()`, antes de insertar o actualizar, y añade sufijo `-1`, `-2` si hace falta. Un nombre repetido ya no puede provocar un error de base de datos.
+- **VShop, catálogo**: si llega un producto sin `id` cuyo nombre ya existe en la tienda, se actualiza ese registro (y se restaura si estaba borrado) en vez de intentar crear un duplicado. El bulk también acepta `unit`, y un `null` parcial no borra `name`, `price`, `quantity` ni `unit`.
+- **Visor**: las respuestas 5xx guardan además la excepción original (clase, mensaje y archivo:línea) junto al cuerpo. El «Server Error» genérico de producción deja de ocultar la causa.
+- **Paquete GoogieHost**: se regeneró `GoogieHost-VShop.zip` con estos cambios; SHA-256 `deeb50083d72dc244c3fde1b00dd371a378337a8410b38cf48a7a42fcda0a40a`.
+- Validación: VShop `php artisan test` con **58 pruebas** en verde (nuevas: bulk con nombre repetido y excepción original en el log de API).

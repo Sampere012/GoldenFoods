@@ -192,7 +192,11 @@ class VShopSyncService {
   }
 
   /// Publica los productos seleccionados y devuelve cuántos se enviaron.
-  Future<int> pushCatalog() async {
+  ///
+  /// Las fotos son opcionales para no bloquear la sincronización automática,
+  /// pero quien publique manualmente puede pasar [imageErrors] para enterarse
+  /// de que el catálogo subió y la imagen no.
+  Future<int> pushCatalog({List<String>? imageErrors}) async {
     final maps = await repository.vshopProductMaps();
     final published = <String, Map<String, Object?>>{};
     for (final map in maps) {
@@ -293,8 +297,9 @@ class VShopSyncService {
         };
         await repository.saveVShopProductMap(savedMap);
         published[name.toLowerCase()] = savedMap;
-      } catch (_) {
+      } catch (error) {
         // La foto es opcional: se reintenta en la siguiente sincronización.
+        imageErrors?.add('Imagen de «$name»: $error');
       }
     }
     return payloads.length;

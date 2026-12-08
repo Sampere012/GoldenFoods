@@ -176,10 +176,16 @@ class _VShopStorePageState extends State<VShopStorePage> {
                       _saveProductMap(name, isActive: value),
                   onCategory: (name, id) =>
                       _saveProductMap(name, categoryId: id),
-                  onPublish: () => _run(
-                    () async => await _sync.pushCatalog(),
-                    'Catálogo publicado.',
-                  ),
+                  onPublish: () => _run(() async {
+                    final imageErrors = <String>[];
+                    await _sync.pushCatalog(imageErrors: imageErrors);
+                    if (imageErrors.isNotEmpty) {
+                      throw VShopApiException(
+                        'Catálogo publicado, pero no se pudo subir alguna '
+                        'foto. ${imageErrors.first}',
+                      );
+                    }
+                  }, 'Catálogo publicado.'),
                 ),
                 _OrdersTab(
                   orders: data.orders,

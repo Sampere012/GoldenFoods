@@ -4239,7 +4239,7 @@ class BusinessRepository {
       if (!triggerReached) return null;
       return const _AutomaticCutOutcome.pending(
         'Umbral de producción alcanzado; el corte de dividendos se aplicará '
-        'al cerrar la caja con ganancia.',
+        'en cuanto se acumule ganancia (al vender o al cerrar la caja).',
       );
     }
 

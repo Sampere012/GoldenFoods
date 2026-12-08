@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:golden_foods_control/core/data/app_database.dart';
 import 'package:golden_foods_control/core/data/business_repository.dart';
+import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -543,9 +545,9 @@ void main() {
           'date': today,
         }, actor: 'test');
 
-        final closing = await repo.closeCash(countedAmount: 200, actor: 'test');
-        final cut = closing['profitDistribution']! as Map<String, Object?>;
+        await repo.closeCash(countedAmount: 200, actor: 'test');
         final savedCut = (await repo.list('profit_distributions')).single;
+        final cut = savedCut;
         final config = (await repo.list('dividends')).single;
         final allocations = savedCut['allocations']! as List;
 
@@ -583,8 +585,10 @@ void main() {
       }, actor: 'test');
 
       final closing = await repo.closeCash(countedAmount: 100, actor: 'test');
-      final cut = closing['profitDistribution']! as Map<String, Object?>;
+      final savedCut = (await repo.list('profit_distributions')).single;
+      final cut = savedCut;
 
+      expect(closing['profitDistribution'], isNull);
       expect(cut['automatic'], isTrue);
       expect(cut['triggerReason'], 'monto');
       expect(cut['allocations'], hasLength(2));
@@ -667,6 +671,116 @@ void main() {
       config = (await repo.list('dividends')).single;
       expect(config['accumulatedProfitCents'], 0);
       expect(config['accumulatedProductionUnits'], 0);
+    });
+
+    test('corta automáticamente al vender sin abrir ni cerrar caja', () async {
+      await createDistribution(
+        byProfit: true,
+        profitThreshold: 50,
+        byProduction: false,
+        productionThreshold: 0,
+      );
+      final today = BusinessRepository.dateKey();
+
+      await repo.createRecord('cash', {
+        'name': 'Venta sin caja',
+        'type': 'Ingreso',
+        'category': 'Venta',
+        'amount': 100.0,
+        'date': today,
+      }, actor: 'test');
+
+      final cut = (await repo.list('profit_distributions')).single;
+      expect(cut['automatic'], isTrue);
+      expect(cut['triggerReason'], 'monto');
+      expect(cut['netCents'], 10000);
+    });
+
+    test('no duplica ganancia en ventas sucesivas sin caja abierta', () async {
+      await createDistribution(
+        byProfit: true,
+        profitThreshold: 500,
+        byProduction: false,
+        productionThreshold: 0,
+      );
+      final today = BusinessRepository.dateKey();
+      for (var index = 0; index < 2; index++) {
+        await repo.createRecord('cash', {
+          'name': 'Venta sin caja $index',
+          'type': 'Ingreso',
+          'category': 'Venta',
+          'amount': 100.0,
+          'date': today,
+        }, actor: 'test');
+      }
+
+      final config = (await repo.list('dividends')).single;
+      expect(config['accumulatedProfitCents'], 20000);
+      expect(await repo.list('profit_distributions'), isEmpty);
+    });
+
+    test('restaurar una copia con ventas sobre el umbral aplica el corte pendiente', () async {
+      final directory = await Directory.systemTemp.createTemp('gf-div-cut-');
+      final database = await AppDatabase.openAtForTesting(
+        databaseFactoryFfi,
+        p.join(directory.path, 'golden_foods.db'),
+      );
+      final restoreRepo = BusinessRepository(database);
+      addTearDown(() async {
+        await database.close();
+        if (await directory.exists()) await directory.delete(recursive: true);
+      });
+
+      await restoreRepo.createRecord('dividends', {
+        'name': 'Distribución automática',
+        'shares': [
+          {'name': 'Ana', 'percentage': 50},
+          {'name': 'Luis', 'percentage': 50},
+        ],
+        'autoCutByProfit': false,
+        'autoCutProfitThreshold': 0,
+        'autoCutByProduction': false,
+        'autoCutProductionThreshold': 0,
+      }, actor: 'test');
+      final today = BusinessRepository.dateKey();
+      await restoreRepo.createRecord('cash', {
+        'name': 'Venta previa a la copia',
+        'type': 'Ingreso',
+        'category': 'Venta',
+        'amount': 100.0,
+        'date': today,
+      }, actor: 'test');
+
+      final backup = Map<String, Object?>.from(await restoreRepo.exportData());
+      final records = (backup['records']! as List).map((row) {
+        final record = Map<String, Object?>.from(row as Map);
+        if (record['module'] == 'dividends') {
+          final payload =
+              jsonDecode(record['payload']! as String) as Map<String, Object?>;
+          payload['autoCutByProfit'] = true;
+          payload['autoCutProfitThreshold'] = 50.0;
+          record['payload'] = jsonEncode(payload);
+        }
+        return record;
+      }).toList();
+      final settings = (backup['settings'] as List? ?? const [])
+          .where(
+            (row) => !((row as Map)['key'] as String? ?? '').startsWith(
+              'autoCutProcessedProfit:',
+            ),
+          )
+          .toList();
+
+      await restoreRepo.importData({
+        ...backup,
+        'records': records,
+        'settings': settings,
+      });
+
+      final cut = (await restoreRepo.list('profit_distributions')).single;
+      expect(cut['automatic'], isTrue);
+      expect(cut['triggerReason'], 'monto');
+      expect(cut['netCents'], 10000);
     });
   });
 

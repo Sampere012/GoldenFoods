@@ -291,6 +291,18 @@ class BusinessRepository {
         }
       }
     });
+    if (module == 'cash' && values['type'] == 'Ingreso') {
+      // El corte automático no depende del cierre manual de caja: al registrar
+      // una venta (ingreso) se reevalúa el umbral y se aplica el corte si la
+      // ganancia acumulada ya lo alcanzó.
+      final periodDate = (values['date'] as String? ?? '').trim();
+      if (periodDate.isNotEmpty) {
+        await _applyAutomaticDividendForPeriod(
+          periodDate: periodDate,
+          actor: actor,
+        );
+      }
+    }
     return {...values, 'id': id, 'title': title};
   }
 
@@ -2182,8 +2194,13 @@ class BusinessRepository {
     final expected =
         _number(session['openingAmount']) + _number(summary['cashMovements']);
     final netProfitCents = (_number(summary['netProfit']) * 100).round();
-    final previouslyProcessedProfitCents =
-        (session['profitProcessedNetCents'] as num?)?.round() ?? 0;
+    final storedProcessedProfitCents = await _storedProcessedProfitCents(
+      sessionDate,
+    );
+    final previouslyProcessedProfitCents = max(
+      (session['profitProcessedNetCents'] as num?)?.round() ?? 0,
+      storedProcessedProfitCents,
+    );
     final positiveNetProfitCents = netProfitCents > 0 ? netProfitCents : 0;
     final addedProfitCents =
         positiveNetProfitCents > previouslyProcessedProfitCents
@@ -2242,16 +2259,24 @@ class BusinessRepository {
           // Se evalúa en cada cierre, incluso si el día no aportó ganancia
           // nueva: así un umbral de producción ya alcanzado se aplica en
           // cuanto exista ganancia acumulada de cierres anteriores.
-          final outcome = await _db.transaction(
-            (txn) => _accrueAutomaticDividendCut(
+          final outcome = await _db.transaction((txn) async {
+            final outcome = await _accrueAutomaticDividendCut(
               txn,
               periodId: sessionDate,
               addedProfitCents: addedProfitCents,
               addedProductionUnits: 0,
               actor: actor,
               now: DateTime.now().toUtc().toIso8601String(),
-            ),
-          );
+            );
+            await _storeProcessedProfitCents(
+              txn,
+              sessionDate,
+              positiveNetProfitCents > previouslyProcessedProfitCents
+                  ? positiveNetProfitCents
+                  : previouslyProcessedProfitCents,
+            );
+            return outcome;
+          });
           final cut = outcome?.distribution;
           final pendingReason = outcome?.pendingReason;
           if (cut != null) {
@@ -2302,6 +2327,17 @@ class BusinessRepository {
         updated,
         actor: actor,
       );
+    }
+    try {
+      final processedProfitCents =
+          (updated['profitProcessedNetCents'] as num?)?.round() ??
+          previouslyProcessedProfitCents;
+      await _db.transaction(
+        (txn) =>
+            _storeProcessedProfitCents(txn, sessionDate, processedProfitCents),
+      );
+    } catch (error) {
+      debugPrint('No se pudo guardar la ganancia procesada del cierre: $error');
     }
     if (!profitHandled) {
       updated['profitDistributionMessage'] = positiveNetProfitCents == 0
@@ -4221,6 +4257,190 @@ class BusinessRepository {
     return _AutomaticCutOutcome.distribution(distribution);
   }
 
+  /// Evalúa el corte automático de dividendos para un período (día) y devuelve
+  /// el resultado con la ganancia neta y el estado del umbral. Se usa tanto en
+  /// el cierre de caja como en el registro de ingresos para que el corte no
+  /// dependa de que el usuario cierre la caja manualmente.
+  Future<_AutomaticDividendEvaluation> _evaluateAutomaticDividendPeriod({
+    required String periodDate,
+    required String actor,
+  }) async {
+    final summary = await dailyCashSummary(periodDate);
+    final netProfitCents = (_number(summary['netProfit']) * 100).round();
+    final sessions = await cashSessions();
+    final session = sessions
+        .where((item) => (item['date'] as String? ?? '') == periodDate)
+        .firstOrNull;
+    final sessionProcessedProfitCents =
+        (session?['profitProcessedNetCents'] as num?)?.round() ?? 0;
+    final storedProcessedProfitCents = await _storedProcessedProfitCents(
+      periodDate,
+    );
+    // La ganancia ya evaluada puede venir de la sesión de caja o del registro
+    // independiente que cubre también las ventas hechas sin caja abierta.
+    final previouslyProcessedProfitCents = max(
+      sessionProcessedProfitCents,
+      storedProcessedProfitCents,
+    );
+    final positiveNetProfitCents = netProfitCents > 0 ? netProfitCents : 0;
+    final addedProfitCents =
+        positiveNetProfitCents > previouslyProcessedProfitCents
+        ? positiveNetProfitCents - previouslyProcessedProfitCents
+        : 0;
+    final processedProfitCents = max(
+      positiveNetProfitCents,
+      previouslyProcessedProfitCents,
+    );
+    final configurations = await list('dividends');
+    final automatic =
+        configurations.isNotEmpty &&
+        _automaticDividendEnabled(configurations.first);
+    final outcome = await _db.transaction((txn) async {
+      final outcome = await _accrueAutomaticDividendCut(
+        txn,
+        periodId: periodDate,
+        addedProfitCents: addedProfitCents,
+        addedProductionUnits: 0,
+        actor: actor,
+        now: DateTime.now().toUtc().toIso8601String(),
+      );
+      // El registro independiente sólo aplica al corte automático. Con el
+      // reparto manual el cierre debe seguir viendo la ganancia sin procesar.
+      if (automatic) {
+        await _storeProcessedProfitCents(txn, periodDate, processedProfitCents);
+      }
+      return outcome;
+    });
+    return _AutomaticDividendEvaluation(
+      netProfitCents: netProfitCents,
+      positiveNetProfitCents: positiveNetProfitCents,
+      addedProfitCents: addedProfitCents,
+      previouslyProcessedProfitCents: previouslyProcessedProfitCents,
+      outcome: outcome,
+      sessionId: session?['id'] as String?,
+      automatic: automatic,
+    );
+  }
+
+  /// Evalúa y aplica el corte automático de un período, guardando la ganancia
+  /// procesada en la sesión de caja (si existe) y notificando cuando se crea
+  /// una distribución.
+  Future<_AutomaticDividendEvaluation> _applyAutomaticDividendForPeriod({
+    required String periodDate,
+    required String actor,
+  }) async {
+    final evaluation = await _evaluateAutomaticDividendPeriod(
+      periodDate: periodDate,
+      actor: actor,
+    );
+    final cut = evaluation.outcome?.distribution;
+    if (evaluation.automatic && evaluation.sessionId != null) {
+      final processedProfitCents = max(
+        evaluation.positiveNetProfitCents,
+        evaluation.previouslyProcessedProfitCents,
+      );
+      await updateRecord(evaluation.sessionId!, cashSessionsModule, {
+        'profitProcessedNetCents': processedProfitCents,
+        'dailyNetProfit': evaluation.netProfitCents / 100,
+      }, actor: actor);
+    }
+    if (cut != null) await _notifyAutomaticDividendCut(cut);
+    return evaluation;
+  }
+
+  static String _processedProfitSettingKey(String periodDate) =>
+      'autoCutProcessedProfit:$periodDate';
+
+  static bool _automaticDividendEnabled(Map<String, Object?> config) {
+    final profitThreshold = _number(config['autoCutProfitThreshold']);
+    final productionThreshold = _number(config['autoCutProductionThreshold']);
+    return (config['autoCutByProfit'] == true && profitThreshold > 0) ||
+        (config['autoCutByProduction'] == true && productionThreshold > 0);
+  }
+
+  Future<int> _storedProcessedProfitCents(String periodDate) async {
+    final raw = await getSetting(_processedProfitSettingKey(periodDate));
+    return int.tryParse((raw ?? '').trim()) ?? 0;
+  }
+
+  Future<void> _storeProcessedProfitCents(
+    DatabaseExecutor txn,
+    String periodDate,
+    int cents,
+  ) => txn.insert('settings', {
+    'key': _processedProfitSettingKey(periodDate),
+    'value': '$cents',
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  /// Tras restaurar una copia, aplica el corte automático pendiente: una base
+  /// con ventas por encima del umbral que se restauró sin haber cortado debe
+  /// quedar al día sin esperar a que el usuario cierre la caja o vuelva a
+  /// vender.
+  Future<void> _applyAutomaticCutAfterRestore({required String actor}) async {
+    try {
+      final configurations = await list('dividends');
+      if (configurations.isEmpty) return;
+      final config = configurations.first;
+      if (!_automaticDividendEnabled(config)) return;
+
+      final cashRows = await list('cash');
+      final dates = <String>{};
+      for (final row in cashRows) {
+        if (row['type'] != 'Ingreso') continue;
+        final date = (row['date'] as String? ?? '').trim();
+        if (RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date)) dates.add(date);
+      }
+
+      final accumulatedProfitCents =
+          (config['accumulatedProfitCents'] as num?)?.round() ?? 0;
+      if (accumulatedProfitCents > 0) {
+        // Ya hay ganancia acumulada en la copia: se evalúa el umbral con esa
+        // ganancia sin volver a sumar las ventas históricas.
+        final orderedDates = dates.toList()..sort();
+        final periodDate = orderedDates.isNotEmpty
+            ? orderedDates.last
+            : dateKey();
+        final outcome = await _db.transaction(
+          (txn) => _accrueAutomaticDividendCut(
+            txn,
+            periodId: periodDate,
+            addedProfitCents: 0,
+            addedProductionUnits: 0,
+            actor: actor,
+            now: DateTime.now().toUtc().toIso8601String(),
+          ),
+        );
+        final cut = outcome?.distribution;
+        if (cut != null) await _notifyAutomaticDividendCut(cut);
+        return;
+      }
+
+      if (dates.isEmpty) return;
+      final distributions = await list('profit_distributions');
+      String? lastDistributedPeriod;
+      for (final distribution in distributions) {
+        final period = (distribution['periodId'] as String? ?? '').trim();
+        if (period.isEmpty) continue;
+        if (lastDistributedPeriod == null ||
+            period.compareTo(lastDistributedPeriod) > 0) {
+          lastDistributedPeriod = period;
+        }
+      }
+      final orderedDates = dates.toList()..sort();
+      for (final date in orderedDates) {
+        if (lastDistributedPeriod != null &&
+            date.compareTo(lastDistributedPeriod) <= 0) {
+          continue;
+        }
+        await _applyAutomaticDividendForPeriod(periodDate: date, actor: actor);
+      }
+    } catch (error) {
+      debugPrint(
+        'No se pudo aplicar el corte automático tras restaurar: $error',
+      );
+    }
+  }
+
   Future<Map<String, Object?>> _notifyAutomaticDividendCut(
     Map<String, Object?> distribution,
   ) async {
@@ -4647,6 +4867,7 @@ class BusinessRepository {
             : const ['settings'],
       );
       await reloadAfterRestore();
+      await _applyAutomaticCutAfterRestore(actor: 'restauración');
       return safety;
     } finally {
       if (stageAttached) {
@@ -4861,6 +5082,7 @@ class BusinessRepository {
             : const ['settings'],
       );
       await reloadAfterRestore();
+      await _applyAutomaticCutAfterRestore(actor: 'restauración');
       return safety;
     } finally {
       if (attached) await _db.execute('DETACH DATABASE gf_stage');
@@ -5812,4 +6034,25 @@ class _AutomaticCutOutcome {
 
   final Map<String, Object?>? distribution;
   final String? pendingReason;
+}
+
+/// Resultado de evaluar el corte automático de dividendos para un período.
+class _AutomaticDividendEvaluation {
+  const _AutomaticDividendEvaluation({
+    required this.netProfitCents,
+    required this.positiveNetProfitCents,
+    required this.addedProfitCents,
+    required this.previouslyProcessedProfitCents,
+    required this.outcome,
+    required this.sessionId,
+    required this.automatic,
+  });
+
+  final int netProfitCents;
+  final int positiveNetProfitCents;
+  final int addedProfitCents;
+  final int previouslyProcessedProfitCents;
+  final _AutomaticCutOutcome? outcome;
+  final String? sessionId;
+  final bool automatic;
 }

@@ -297,10 +297,18 @@ class BusinessRepository {
       // ganancia acumulada ya lo alcanzó.
       final periodDate = (values['date'] as String? ?? '').trim();
       if (periodDate.isNotEmpty) {
-        await _applyAutomaticDividendForPeriod(
-          periodDate: periodDate,
-          actor: actor,
-        );
+        try {
+          await _applyAutomaticDividendForPeriod(
+            periodDate: periodDate,
+            actor: actor,
+          );
+        } catch (error) {
+          // La venta ya quedó guardada; un fallo del corte no debe impedirla.
+          debugPrint(
+            'No se pudo aplicar el corte automático al registrar el ingreso: '
+            '$error',
+          );
+        }
       }
     }
     return {...values, 'id': id, 'title': title};

@@ -4163,6 +4163,16 @@ class BusinessRepository {
       actor,
       now,
     );
+    await _saveReportSnapshotForCut(
+      txn,
+      periodId: periodId,
+      distributionId: saved['id']! as String,
+      actor: actor,
+      now: now,
+      automatic: automatic,
+      netCents: netCents,
+      triggerReason: metadata['triggerReason'] as String?,
+    );
     await _audit(
       txn,
       actor,
@@ -4181,6 +4191,220 @@ class BusinessRepository {
 
   /// Resultado de evaluar los umbrales automáticos: o se reparte una
   /// distribución, o el umbral quedó pendiente porque aún no hay ganancia.
+  static String reportSnapshotModule = 'report_snapshots';
+  static String reportSnapshotCutSettingKey(String distributionId) =>
+      'reportSnapshotCut:$distributionId';
+  static String reportSnapshotLastCutKey = 'reportSnapshot:lastCutAt';
+
+  Future<Map<String, Object?>> _reportSnapshotData({
+    required DateTime from,
+    required DateTime to,
+    DatabaseExecutor? executor,
+  }) async {
+    Future<List<Map<String, Object?>>> readModule(String module) async {
+      final db = executor ?? _db;
+      final rows = await db.query(
+        'records',
+        where: 'module = ?',
+        whereArgs: [module],
+        orderBy: 'created_at DESC',
+      );
+      return rows.map(_decodeRecord).toList(growable: false);
+    }
+
+    final cash = await readModule('cash');
+    final production = await readModule('production');
+    final purchases = await readModule('purchases');
+    bool within(Map<String, Object?> row, String dateKey) {
+      final date = DateTime.tryParse(row[dateKey] as String? ?? '');
+      return date != null && !date.isBefore(from) && !date.isAfter(to);
+    }
+
+    final periodCash = cash.where((row) => within(row, 'date')).toList();
+    final income = periodCash
+        .where((row) => row['type'] == 'Ingreso')
+        .fold<double>(0, (sum, row) => sum + _number(row['amount']));
+    final expenses = periodCash
+        .where((row) {
+          return row['type'] == 'Gasto' &&
+              row['category'] != 'Compra de inventario' &&
+              row['category'] != 'Retiro de ganancias';
+        })
+        .fold<double>(0, (sum, row) => sum + _number(row['amount']));
+    final participantExpenses = periodCash
+        .where(
+          (row) =>
+              row['type'] == 'Gasto' &&
+              (row['dividendParticipant'] as String? ?? '').trim().isNotEmpty &&
+              (row['dividendParticipant'] as String).toLowerCase() !=
+                  'general' &&
+              row['category'] != 'Compra de inventario' &&
+              row['category'] != 'Retiro de ganancias',
+        )
+        .fold<double>(0, (sum, row) => sum + _number(row['amount']));
+    final periodProduction = production
+        .where((row) => within(row, 'date'))
+        .toList();
+    final productionCost = periodProduction.fold<double>(
+      0,
+      (sum, row) => sum + _number(row['totalCost']),
+    );
+    final periodPurchases = purchases
+        .where((row) => within(row, 'date'))
+        .toList();
+    final paidPurchases = periodPurchases.fold<double>(
+      0,
+      (sum, row) => sum + _number(row['paidAmount']),
+    );
+    final cashPurchases = periodPurchases
+        .where((row) => row['paymentMethod'] == 'Efectivo')
+        .fold<double>(0, (sum, row) => sum + _number(row['paidAmount']));
+    final transferPurchases = periodPurchases
+        .where((row) => row['paymentMethod'] == 'Transferencia')
+        .fold<double>(0, (sum, row) => sum + _number(row['paidAmount']));
+    final net = income - (expenses - participantExpenses) - productionCost;
+    return {
+      'from': DateFormat('yyyy-MM-dd').format(from),
+      'to': DateFormat('yyyy-MM-dd').format(to),
+      'income': income,
+      'productionCost': productionCost,
+      'expenses': expenses,
+      'participantExpenses': participantExpenses,
+      'net': net,
+      'paidPurchases': paidPurchases,
+      'cashPurchases': cashPurchases,
+      'transferPurchases': transferPurchases,
+    };
+  }
+
+  Future<DateTime> lastReportCutDate() => _lastReportCutDate();
+
+  Future<DateTime> _lastReportCutDate() async {
+    final raw = await getSetting(reportSnapshotLastCutKey);
+    final parsed = DateTime.tryParse((raw ?? '').trim());
+    if (parsed != null) {
+      return DateTime(parsed.year, parsed.month, parsed.day);
+    }
+    // Compatibilidad: si no hay marcador pero sí snapshots previos, usa el
+    // último corte guardado para no mostrar reportes viejos como actuales.
+    final snapshots = await list(reportSnapshotModule);
+    DateTime? latest;
+    for (final row in snapshots) {
+      final date = DateTime.tryParse((row['cutAt'] as String? ?? '').trim());
+      if (date == null) continue;
+      final normalized = DateTime(date.year, date.month, date.day);
+      if (latest == null || normalized.isAfter(latest)) latest = normalized;
+    }
+    return latest ?? DateTime(2000);
+  }
+
+  Future<void> markReportCut({
+    required String actor,
+    DateTime? at,
+  }) async {
+    await _ready();
+    final cutAt = (at ?? DateTime.now()).toUtc().toIso8601String();
+    await _db.transaction((txn) async {
+      await txn.insert('settings', {
+        'key': reportSnapshotLastCutKey,
+        'value': cutAt,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await _audit(txn, actor, 'corte de reportes', 'settings', reportSnapshotLastCutKey, {
+        'cutAt': cutAt,
+      });
+    });
+  }
+
+  Future<DateTime> _lastReportCutDateInTxn(DatabaseExecutor txn) async {
+    final rows = await txn.query(
+      'settings',
+      where: 'key = ?',
+      whereArgs: [reportSnapshotLastCutKey],
+      limit: 1,
+    );
+    final raw = rows.isEmpty ? null : rows.first['value'] as String?;
+    final parsed = DateTime.tryParse((raw ?? '').trim());
+    if (parsed != null) {
+      return DateTime(parsed.year, parsed.month, parsed.day);
+    }
+    final snapshots = await txn.query(
+      'records',
+      where: 'module = ?',
+      whereArgs: [reportSnapshotModule],
+    );
+    DateTime? latest;
+    for (final row in snapshots) {
+      final saved = _decodeRecord(row);
+      final date = DateTime.tryParse((saved['cutAt'] as String? ?? '').trim());
+      if (date == null) continue;
+      final normalized = DateTime(date.year, date.month, date.day);
+      if (latest == null || normalized.isAfter(latest)) latest = normalized;
+    }
+    return latest ?? DateTime(2000);
+  }
+
+  Future<void> _saveReportSnapshotForCut(
+    DatabaseExecutor txn, {
+    required String periodId,
+    required String distributionId,
+    required String actor,
+    required String now,
+    required bool automatic,
+    required int netCents,
+    String? triggerReason,
+  }) async {
+    final lastCut = await _lastReportCutDateInTxn(txn);
+    final cutAt = DateTime.tryParse(now)?.toLocal() ?? DateTime.now();
+    final from = DateTime(lastCut.year, lastCut.month, lastCut.day);
+    final to = DateTime(cutAt.year, cutAt.month, cutAt.day, 23, 59, 59);
+    // Evita duplicar el snapshot del mismo corte si se reintenta.
+    final existing = await txn.query(
+      'records',
+      where: 'module = ?',
+      whereArgs: [reportSnapshotModule],
+    );
+    final alreadySaved = existing.any((row) {
+      final saved = _decodeRecord(row);
+      return saved['distributionId'] == distributionId;
+    });
+    if (!alreadySaved) {
+      final report = await _reportSnapshotData(from: from, to: to, executor: txn);
+      await _insertRecord(
+        txn,
+        reportSnapshotModule,
+        {
+          'name': 'Corte ${DateFormat('dd/MM/yyyy').format(cutAt)}',
+          'distributionId': distributionId,
+          'periodId': periodId,
+          'cutAt': now,
+          'from': report['from'],
+          'to': report['to'],
+          'automatic': automatic,
+          'netCents': netCents,
+          'triggerReason': triggerReason,
+          'report': report,
+        },
+        actor,
+        now,
+      );
+    }
+    await txn.insert('settings', {
+      'key': reportSnapshotLastCutKey,
+      'value': now,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<List<Map<String, Object?>>> listReportSnapshots() async {
+    await _ready();
+    final rows = await list(reportSnapshotModule);
+    rows.sort((a, b) {
+      final da = DateTime.tryParse((a['cutAt'] as String? ?? '')) ?? DateTime(2000);
+      final db = DateTime.tryParse((b['cutAt'] as String? ?? '')) ?? DateTime(2000);
+      return db.compareTo(da);
+    });
+    return rows;
+  }
+
   Future<_AutomaticCutOutcome?> _accrueAutomaticDividendCut(
     DatabaseExecutor txn, {
     required String periodId,
